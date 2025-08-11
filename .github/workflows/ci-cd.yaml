@@ -1,0 +1,77 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+
+env:
+  DOCKER_USER: ${{ secrets.DOCKER_USER }}
+  DOCKER_PASS: ${{ secrets.DOCKER_PASS }}
+  DOCKER_IMAGE: ${{ secrets.DOCKER_USER }}/devsecops-app
+  KUBECONFIG: ${{ secrets.KUBECONFIG }}
+  AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+  AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+
+jobs:
+  build-test-scan:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v3
+
+    # Análise Estática (Bandit)
+    - name: Run Bandit (SAST)
+      run: |
+        pip install bandit
+        bandit -r app/ -f json -o bandit_results.json
+
+    # Build Docker Image
+    - name: Build Docker Image
+      run: |
+        docker build -t $DOCKER_IMAGE:$GITHUB_SHA ./app
+
+    # Análise Dinâmica (Trivy)
+    - name: Scan Docker Image
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: '$DOCKER_IMAGE:$GITHUB_SHA'
+        format: 'table'
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: 'CRITICAL'
+
+    # Push para Docker Hub
+    - name: Push to Docker Hub
+      run: |
+        echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+        docker push $DOCKER_IMAGE:$GITHUB_SHA
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-test-scan
+    steps:
+    - name: Deploy to Kubernetes
+      run: |
+        echo "$KUBECONFIG" > kubeconfig.yaml
+        export KUBECONFIG=kubeconfig.yaml
+        
+        kubectl apply -f kubernetes/deployment.yaml
+        kubectl apply -f kubernetes/service.yaml
+        kubectl apply -f kubernetes/ingress.yaml
+        
+        # Atualiza a imagem
+        kubectl set image deployment/devsecops-deployment \
+          devsecops-container=$DOCKER_IMAGE:$GITHUB_SHA
+
+  invoke-lambda:
+    runs-on: ubuntu-latest
+    needs: [build-test-scan]
+    steps:
+    - name: Invoke Lambda
+      run: |
+        chmod +x ./scripts/invoke_lambda.sh
+        ./scripts/invoke_lambda.sh ${{ secrets.LAMBDA_NAME }} $INGRESS_ENDPOINT
+      env:
+        INGRESS_ENDPOINT: "http://devsecops.example.com"
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_KEY }}
